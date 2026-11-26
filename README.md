@@ -21,6 +21,7 @@ Captured with **Playwright** against a fixture built from recorded run `aa68e041
 - [Security model](#security-model)
 - [Cost and performance (measured)](#cost-and-performance-measured)
 - [Quickstart](#quickstart)
+- [Deployment on AWS](#deployment-on-aws)
 - [Configuration reference](#configuration-reference)
 - [Repository layout](#repository-layout)
 - [Testing strategy](#testing-strategy)
@@ -36,7 +37,7 @@ Captured with **Playwright** against a fixture built from recorded run `aa68e041
 
 ## Status
 
-**Pre-1.0, research-grade.** The cumulative offline gate is **gate 11** (`python scripts/gate.py --phase 11`). It includes onboarding (`treefleet init` / `doctor` / `try`), optional-Jev, and routing tests. Last recorded pass: **406** tests (2026-11-11). That gate and the unit suite are the contract of correctness. **Verified with real models** in recorded runs under `evidence/` (planner, workers, Cursor, reviewer, isolation proofs). **Not production-hardened:** no hosted multi-tenant control plane, Langfuse wiring is deferred (phase 7), and Windows Cursor runs without a sandbox—scope revert and proofs are the boundary.
+**Pre-1.0, research-grade.** The cumulative offline gate is **gate 11** (`python scripts/gate.py --phase 11`). It includes onboarding (`treefleet init` / `doctor` / `try`), optional-Jev, and routing tests. Last recorded pytest result for that gate: **605 passed, 2 skipped** (2026-11-26, `-m "phase0 … phase11 and not live"`). Ruff lint, ruff format and pyright on the orchestrator were red in that run (4 ruff findings and 1 format diff in `src/`, 5 pyright errors in `tests/test_external_api_pr_sentinel.py`), so the full gate was not green. The unit suite is the contract of correctness. **Verified with real models** in recorded runs under `evidence/` (planner, workers, Cursor, reviewer, isolation proofs). Langfuse tracing is optional and off unless the Langfuse keys are set. **Not production-hardened:** no hosted multi-tenant control plane, and Windows Cursor runs without a sandbox—scope revert and proofs are the boundary.
 
 | Area | Verified live | Offline / faked |
 |---|---|---|
@@ -570,6 +571,31 @@ CLI entry point after install: `treefleet` (`treefleet.cli:main`). `treefleet mo
 
 ---
 
+## Deployment on AWS
+
+A single-host deployment exists. It is not a multi-tenant service.
+
+- **One EC2 instance** (Ubuntu 24.04) with **no inbound security-group rules**.
+- **UI access** only through an SSM Session Manager port-forward to `127.0.0.1:8765` on the instance. Anyone with `ssm:StartSession` on the instance can reach the UI.
+- **Secrets** live in SSM Parameter Store under `/treefleet/` and are rendered into the service environment at start.
+- **Idle watchdog** powers the instance off (stop, not terminate) after **45 min** of inactivity, and after **12 h** of uptime when no UI connection is established.
+
+Runbook: [`docs/DEPLOY-AWS.md`](docs/DEPLOY-AWS.md). Rehearsal and failure playbook: [`docs/DEMO-DAY.md`](docs/DEMO-DAY.md). Design audit: [`docs/aws-deploy-audit.md`](docs/aws-deploy-audit.md).
+
+### Live AWS runs (25 Nov 2026)
+
+Both runs: `m7i-flex.large`, `ap-south-1`, PR mode (`auto_merge = false`), three parallel docstring tasks on a demo repo, plan approved in the UI. Numbers are copied from each folder's `run.json` and `events.jsonl`; see the `facts.md` beside them.
+
+| Run | Code on the box | Outcome | Evidence |
+|---|---|---|---|
+| `b2597752` | `5a9dad8` (`feat/langfuse-observability`) | **Failed at the PR step.** All 3 tasks `done` and approved. PRs #124 and #125 were opened and recorded. For the third task, `gh` created PR #126, then returned a GraphQL error, so TreeFleet recorded `open_failed` and never reconciled it. No `report.json`, so no total cost. | [`evidence/aws-final/`](evidence/aws-final/) |
+| Fix | `c9eae68` adopt an already-created PR instead of failing the open; `8825d06` test stub follow-up | Unit-tested in `tests/test_pr_provider.py` and `tests/test_pr_stage.py`. | commits on `fix/pr-open-reconcile` |
+| `3617fdfd` | `8825d06` (`fix/pr-open-reconcile`) | **3 PRs (#127 to #129), all checks green**, board showed "3 ready to merge". No `run.done` event and no `report.json`, so no total cost: the orchestrator was still polling when the instance was shut down. | [`evidence/aws-final-2/`](evidence/aws-final-2/) |
+
+The GitHub error from `b2597752` did not recur in `3617fdfd`: it has no `pr.open_retry`, no `pr.open_failed`, and no `adopted: true`. The **adoption path is covered by unit tests only and was not exercised live.**
+
+---
+
 ## Configuration reference
 
 Secrets **must not** appear in `treefleet.toml`. Unknown top-level keys are rejected.
@@ -660,7 +686,7 @@ Never weaken a failing test to green the gate; fix the cause ([`docs/PHASES.md`]
 
 ## Platform support
 
-Developed and live-verified on **Windows only**. macOS and Linux code paths exist in the tree but are **not** live-verified. No cross-platform readiness claims beyond that.
+Developed on **Windows**. Live-verified on Windows laptop runs and on **Ubuntu 24.04** (EC2, `ap-south-1`, 25 Nov 2026, runs `b2597752` and `3617fdfd`; see [Live AWS runs](#live-aws-runs-25-nov-2026)). **macOS is not live-verified.**
 
 ## Limitations and known issues
 
@@ -679,8 +705,7 @@ Developed and live-verified on **Windows only**. macOS and Linux code paths exis
 | Tracker intake | Open work from GitHub issues into tasks |
 | Live conflict-resolution run | End-to-end demo of merge conflict + resolve round |
 | Chat notifier / fixer integration | Route human messages into the reaction table |
-| Observability export | Langfuse or OpenTelemetry as a supported path |
-| Cloud runtime | Hosted orchestrator with the same contracts |
+| Multi-tenant hosted runtime | Single-host EC2 deployment exists: [`docs/DEPLOY-AWS.md`](docs/DEPLOY-AWS.md) |
 
 ## Inspired by
 
@@ -699,7 +724,11 @@ TreeFleet is **inspired by** [Agent Orchestrator](https://github.com/Orchestrato
 | [`docs/SESSIONS.md`](docs/SESSIONS.md) | Lifecycle, cleanup, kill rules |
 | [`docs/PHASES.md`](docs/PHASES.md) | Build phases and gate protocol |
 | [`docs/STATUS.md`](docs/STATUS.md) | What is done vs deferred |
+| [`docs/DEPLOY-AWS.md`](docs/DEPLOY-AWS.md) | Single-EC2 + SSM deployment runbook |
+| [`docs/aws-deploy-audit.md`](docs/aws-deploy-audit.md) | Read-only audit behind the AWS deployment design |
 | [`docs/DEMO-DAY.md`](docs/DEMO-DAY.md) | AWS demo-day rehearsal and failure playbook |
+| [`docs/DEMO_RUNBOOK.md`](docs/DEMO_RUNBOOK.md) | Path-neutral PR-mode demo instructions |
+| [`docs/DEMO.md`](docs/DEMO.md) | Earlier demo notes (superseded by `DEMO_RUNBOOK.md`; machine-specific paths) |
 | [`AGENTS.md`](AGENTS.md) | Contributor hard rules |
 
 ---
