@@ -264,6 +264,34 @@ def _leave(cm: Any, exc: BaseException | None) -> None:
         log.warning("cursor span close failed: %s", type(err).__name__)
 
 
+def pr_event(
+    name: str,
+    *,
+    run_id: str = "",
+    task_id: str = "",
+    state: str = "",
+    number: int | None = None,
+    comment_id: int | None = None,
+    sha: str = "",
+) -> None:
+    """One pull request transition as a Langfuse event. Ids, numbers and states only, never text.
+
+    Independent of LANGFUSE_CAPTURE_CONTENT because nothing here is content. Never raises.
+    """
+    if _client is None:
+        return
+    meta: dict[str, Any] = {"run_id": run_id, "task_id": task_id, "state": state, "sha": sha}
+    if number is not None:
+        meta["number"] = int(number)
+    if comment_id is not None:
+        meta["comment_id"] = int(comment_id)
+    meta = {key: value for key, value in meta.items() if value not in ("", None)}
+    try:
+        _client.create_event(name=name, metadata=meta)
+    except Exception as exc:
+        log.warning("pr event not recorded: %s", type(exc).__name__)
+
+
 def flush(timeout_s: float = FLUSH_TIMEOUT_S) -> None:
     """Send queued spans. Bounded by a timeout and never raises."""
     client = _client

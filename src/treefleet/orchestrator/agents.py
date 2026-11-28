@@ -46,8 +46,10 @@ from treefleet.guards.text import redact
 _PLAN_INSTRUCTION = (
     "Return one JSON object for a Plan and nothing else. No markdown. "
     "Fields: goal, rationale, tasks. "
-    "Each task has id, title, instructions, allowed_paths, and optional depends_on, "
+    "Each task has id, title, instructions, allowed_paths, acceptance, and optional depends_on, "
     "check_ids, complexity, and model_override. "
+    "acceptance is a list of 2 to 5 short, testable bullets (one sentence each, under 200 characters) "
+    "that a reviewer can check against the diff. "
     "complexity is trivial, moderate, or complex. Ids are lowercase slugs. "
     "Every task edits at least one file. allowed_paths names the files that task edits. "
     "Do not add a task that only inspects, reviews, explores, reads, investigates, or runs tests or commands. "
@@ -76,7 +78,19 @@ def _normalize_plan(text: str) -> str:
             mapped = _COMPLEXITY_ALIASES.get(value.strip().lower())
             if mapped:
                 task["complexity"] = mapped
+        if "acceptance" in task:
+            task["acceptance"] = _clean_acceptance(task["acceptance"])
     return json.dumps(data)
+
+
+def _clean_acceptance(value: object) -> list[str]:
+    """A model-written acceptance list becomes at most 5 non-empty strings of at most 200 characters."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    cleaned = [" ".join(item.split())[:200] for item in value if isinstance(item, str)]
+    return [item for item in cleaned if item][:5]
 
 
 class RunBundle:
@@ -478,6 +492,7 @@ async def _plan_once(
     replan = (
         f"The plan was rejected: {problem}. "
         "Every task must edit a file. allowed_paths names that file. "
+        "Every task needs acceptance: 2 to 5 short, testable bullets. "
         "Paths must be repo-relative. No .., no absolute paths, no .git, no .cursor, no .env. "
         "Do not start a title or instructions with inspect, review, explore, investigate, run, or check. "
         "Leave depends_on empty. Return only the corrected JSON object.\n\n"

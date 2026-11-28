@@ -20,14 +20,49 @@ from treefleet.pr.loop import (
 )
 from treefleet.pr.models import PR, OpenPR
 from treefleet.pr.preflight import external_hook_block
-from treefleet.pr.safety import PrSafetyError, pr_body, push_refspec, task_branch
+from treefleet.pr.safety import PrSafetyError, PushRejected, pr_body, push_refspec, task_branch
 from treefleet.pr.trust import trusted_logins
 
 Push = Callable[[str], str]
 
 
-def git_push(repo: Path, run_id: str, task_id: str, settings: PrSettings) -> str:
-    """Push exactly tf/<run>/<task>. The remote URL is checked and never returned."""
+_NON_FF_MARKERS = ("non-fast-forward", "fetch first", "tip of your current branch is behind")
+_FETCH_TIMEOUT_S = 120
+
+
+def _non_fast_forward(proc: object) -> bool:
+    text = f"{getattr(proc, 'stderr', '')}\n{getattr(proc, 'stdout', '')}".lower()
+    return any(marker in text for marker in _NON_FF_MARKERS)
+
+
+def merge_remote_tip(worktree: Path, branch: str) -> None:
+    """Merge the remote branch tip into the task worktree. A fast-forward or a clean merge only.
+
+    Raises PushRejected when the remote is not ahead, cannot be fetched, or does not merge cleanly.
+    """
+    from treefleet.git.worktrees import run_git
+
+    fetched = run_git(["fetch", "origin", branch], cwd=worktree, timeout=_FETCH_TIMEOUT_S)
+    if fetched.returncode != 0:
+        raise PushRejected("remote branch could not be fetched")
+    tip = run_git(["rev-parse", "FETCH_HEAD"], cwd=worktree)
+    if tip.returncode != 0 or not tip.stdout.strip():
+        raise PushRejected("remote branch could not be fetched")
+    behind = run_git(["merge-base", "--is-ancestor", tip.stdout.strip(), "HEAD"], cwd=worktree)
+    if behind.returncode == 0:
+        raise PushRejected("push rejected but the remote branch is not ahead")
+    merged = run_git(["merge", "--no-edit", tip.stdout.strip()], cwd=worktree, timeout=_FETCH_TIMEOUT_S)
+    if merged.returncode != 0:
+        run_git(["merge", "--abort"], cwd=worktree)
+        raise PushRejected("remote branch changes do not merge cleanly")
+
+
+def git_push(repo: Path, run_id: str, task_id: str, settings: PrSettings, worktree: Path | None = None) -> str:
+    """Push exactly tf/<run>/<task>. The remote URL is checked and never returned.
+
+    A non-fast-forward rejection fetches the remote branch, merges it into the task worktree, and retries
+    the push once. It never forces. Any other failure raises PrSafetyError.
+    """
     from treefleet.git.worktrees import run_git
 
     remote = run_git(["remote", "get-url", "origin"], cwd=repo)
@@ -40,10 +75,17 @@ def git_push(repo: Path, run_id: str, task_id: str, settings: PrSettings) -> str
         configured_repo=settings.repo,
         base=settings.base,
     )
-    pushed = run_git(args, cwd=repo)
-    if pushed.returncode != 0:
-        raise PrSafetyError("git push failed")
     branch = task_branch(run_id, task_id)
+    pushed = run_git(args, cwd=repo, timeout=_FETCH_TIMEOUT_S)
+    if pushed.returncode != 0:
+        if not _non_fast_forward(pushed):
+            raise PrSafetyError("git push failed")
+        if worktree is None or not worktree.is_dir():
+            raise PushRejected("push rejected and the task worktree is not available to merge into")
+        merge_remote_tip(worktree, branch)
+        retried = run_git(args, cwd=repo, timeout=_FETCH_TIMEOUT_S)
+        if retried.returncode != 0:
+            raise PushRejected("push rejected again after merging the remote branch")
     sha = run_git(["rev-parse", branch], cwd=repo)
     if sha.returncode != 0 or not sha.stdout.strip():
         raise PrSafetyError("git push failed")
@@ -103,13 +145,20 @@ def drive(
         branch = task_branch(run_id, task_id)
         # Build the refspec even when push is injected, so a bad remote still aborts.
         push_refspec(run_id, task_id, remote_url=remote_url, configured_repo=settings.repo, base=settings.base)
-        sha = push(task_id)
+        try:
+            sha = push(task_id)
+        except PushRejected as exc:
+            hooks.note("pr.push_rejected", task_id, {"reason": exc.reason[:300]})
+            raise
         body = pr_body(
             goal=task.get("goal", ""),
             scope=task.get("scope", ""),
             verdict=task.get("verdict", ""),
             checks=task.get("checks", ""),
             run_id=run_id,
+            task_id=task_id,
+            plan=task.get("plan", ""),
+            acceptance=[line for line in task.get("acceptance", "").split("\n") if line.strip()],
         )
         def on_retry(attempt: int, reason_class: str) -> None:
             hooks.note(

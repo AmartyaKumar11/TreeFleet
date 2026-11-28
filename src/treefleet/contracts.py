@@ -146,7 +146,9 @@ class RunRequest(_Model):
     goal: Annotated[str, StringConstraints(min_length=10, max_length=2000)]
     repo: Annotated[str, StringConstraints(min_length=1, max_length=500)]
     base_ref: Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9._/\-]+$")] = "HEAD"
-    pr_base: Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9._/\-]+$")] | None = None
+    pr_base: Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9._/\-]+$")] | None = (
+        None
+    )
     max_workers: int = Field(default=3, ge=1, le=6)
     checks: dict[Slug, Annotated[str, StringConstraints(min_length=1, max_length=300)]] = Field(
         default_factory=dict, max_length=8
@@ -168,6 +170,9 @@ class TaskSpec(_Model):
     denied_paths: list[RelGlob] = Field(default_factory=list, max_length=20)
     depends_on: list[Slug] = Field(default_factory=list, max_length=5)
     check_ids: list[Slug] = Field(default_factory=list, max_length=5)
+    acceptance: list[Annotated[str, StringConstraints(min_length=1, max_length=200)]] = Field(
+        default_factory=list, max_length=8
+    )
     complexity: Complexity = Complexity.MODERATE
     model_override: ModelChoice | None = None
 

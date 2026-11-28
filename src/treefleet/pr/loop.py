@@ -8,7 +8,14 @@ from dataclasses import dataclass, field
 from treefleet.guards.text import redact
 from treefleet.pr.accept import classify_check, format_revision, parse_acceptance, revision_request
 from treefleet.pr.models import CheckRun, OpenPR, PRState, TrackedComment
-from treefleet.pr.safety import MARKER, comment_kind, delimited_feedback, public_text
+from treefleet.pr.safety import (
+    EXTERNAL_REVIEW_MARKER,
+    MARKER,
+    PushRejected,
+    comment_kind,
+    delimited_feedback,
+    public_text,
+)
 from treefleet.reactions import Action, Event, ReactionTable, default_table, resolve
 
 _POLL_BACKOFF_S = (5.0, 15.0, 45.0)
@@ -95,8 +102,23 @@ def poll_once(
             continue
         try:
             _poll_item(item, provider, trusted=trusted, policy=policy, auto_merge=auto_merge, hooks=hooks)
+        except PushRejected as exc:
+            _push_rejected(item, exc, hooks)
         except Exception as exc:
             raise PollItemError(item.task_id, exc) from exc
+
+
+def _push_rejected(item: OpenPR, exc: PushRejected, hooks: PollHooks) -> None:
+    """The remote branch moved and could not be merged. Stop revising this PR. Never force."""
+    item.status = "needs_review"
+    item.unresolved = True
+    item.pending_revision = False
+    item.last_failure = public_text(exc.reason)[:1800]
+    hooks.note("pr.push_rejected", item.task_id, {"number": item.number, "reason": exc.reason[:300]})
+
+
+def _is_external_review(comment: object) -> bool:
+    return str(getattr(comment, "body", "")).lstrip("﻿ \t\r\n").startswith(EXTERNAL_REVIEW_MARKER)
 
 
 def _poll_item(
@@ -124,6 +146,10 @@ def _poll_item(
     for comment in comments:
         item.last_comment_id = max(item.last_comment_id, comment.id)
         kind = comment_kind(comment, trusted, opened_at=item.opened_at)
+        if kind not in {"own", "stale"} and _is_external_review(comment):
+            # The external reviewer fixes its own findings. A second fixer here would fight it.
+            hooks.note("pr.external_review_seen", item.task_id, {"comment_id": comment.id})
+            continue
         if kind != "trusted":
             hooks.note(
                 "pr.comment_ignored",
@@ -242,7 +268,7 @@ def _revise(item: OpenPR, feedback: str, provider: object, hooks: PollHooks, *, 
     hooks.note("pr.revision_started", item.task_id, {"attempt": attempt, "number": item.number})
     try:
         new_sha = hooks.revise(item.task_id, feedback)
-    except WorkerStartFailed:
+    except (WorkerStartFailed, PushRejected):
         item.pending_revision = False
         raise
     except CheckUnavailable as exc:

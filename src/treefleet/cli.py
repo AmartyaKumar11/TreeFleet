@@ -363,6 +363,7 @@ def _pr_watch(record: object, settings: object) -> int:
     from treefleet.pr.hooks import hooks_for_watch, task_diff
     from treefleet.pr.loop import CheckUnavailable, WorkerStartFailed
     from treefleet.pr.models import OpenPR, TrackedComment
+    from treefleet.pr.safety import PushRejected
     from treefleet.pr.stage import git_push, poll_until
     from treefleet.sessions import RunRecord, RunStore
     from treefleet.worker.spawner import before_spawn, crew_python, free_port, last_log_line, spawn_worker, worker_env
@@ -504,8 +505,18 @@ def _pr_watch(record: object, settings: object) -> int:
         if not result.commit_made or not result.head_sha:
             print(f"revision made no commit for {task_id}", file=sys.stderr)
             return None
+        task_row = next((row for row in tasks if row.task_id == task_id), None)
+        worktree = Path(task_row.worktree) if task_row is not None and task_row.worktree else None
         try:
-            return git_push(Path(record.repo), record.run_id, task_id, settings.pr)  # type: ignore[attr-defined]
+            return git_push(
+                Path(record.repo),
+                record.run_id,
+                task_id,
+                settings.pr,  # type: ignore[attr-defined]
+                worktree=worktree,
+            )
+        except PushRejected:
+            raise
         except Exception as exc:
             print(f"push failed for {task_id}: {type(exc).__name__}", file=sys.stderr)
             return None

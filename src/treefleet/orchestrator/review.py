@@ -27,6 +27,7 @@ from treefleet.orchestrator.agents import (
     read_plan,
     read_results,
 )
+from treefleet.pr.safety import PushRejected, acceptance_for
 from treefleet.reactions import Action, Decision, Event, ReactionTable, default_table, reaction_payload, resolve
 
 # One re-dispatch by default. treefleet.toml [revise] max_rounds is the live value.
@@ -944,9 +945,45 @@ def _pr_push(bundle: RunBundle) -> Callable[[str], str]:
         return injected
 
     def push(task_id: str) -> str:
-        return git_push(bundle.repo, bundle.run_id, task_id, bundle.settings.pr)
+        return git_push(
+            bundle.repo,
+            bundle.run_id,
+            task_id,
+            bundle.settings.pr,
+            worktree=bundle.worktree_root / bundle.run_id / task_id,
+        )
 
     return push
+
+
+# Only ids, numbers and states go to Langfuse. Never text.
+_TRACED_PR_EVENTS = {
+    "pr.opened": "opened",
+    "pr.merged": "merged",
+    "pr.closed": "closed",
+    "pr.push_rejected": "push_rejected",
+    "pr.external_review_seen": "external_review_seen",
+}
+
+
+def trace_pr_event(bundle: RunBundle, kind: str, task_id: str, payload: dict[str, object]) -> None:
+    """A Langfuse event for a pull request transition. Non-fatal and a no-op when tracing is off."""
+    state = _TRACED_PR_EVENTS.get(kind)
+    if state is None:
+        return
+    from treefleet import observability
+
+    number = payload.get("number")
+    comment_id = payload.get("comment_id")
+    observability.pr_event(
+        kind,
+        run_id=bundle.run_id,
+        task_id=task_id,
+        state=state,
+        number=number if isinstance(number, int) else None,
+        comment_id=comment_id if isinstance(comment_id, int) else None,
+        sha=str(payload.get("sha") or ""),
+    )
 
 
 async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
@@ -985,7 +1022,9 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
             {
                 "id": task_id,
                 "title": task.title,
-                "goal": bundle.request.goal,
+                "goal": plan.goal,
+                "plan": f"{task.title}. {task.instructions}",
+                "acceptance": "\n".join(acceptance_for(task.acceptance, task.check_ids, task.instructions)),
                 "scope": ", ".join(task.allowed_paths),
                 "verdict": note[:180],
                 "checks": "pending",
@@ -994,6 +1033,7 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
 
     def emit(kind: str, task_id: str, payload: dict[str, object]) -> None:
         _emit(bundle, kind, task_id, 0, {key: value for key, value in payload.items()})
+        trace_pr_event(bundle, kind, task_id, payload)
         fields: dict[str, object] = {}
         if kind == "pr.opened":
             fields = {
@@ -1004,6 +1044,12 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
                 "pr_open": True,
                 "pr_status": "open",
                 "pr_checks": "pending",
+            }
+        elif kind == "pr.push_rejected":
+            fields = {
+                "status": "needs_review",
+                "pr_status": "needs_review",
+                "reason": str(payload.get("reason") or "push rejected"),
             }
         elif kind == "pr.open_retry":
             fields = {
@@ -1070,7 +1116,15 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
             return None
         results[task_id] = fresh
         try:
-            return git_push(bundle.repo, bundle.run_id, task_id, bundle.settings.pr)
+            return git_push(
+                bundle.repo,
+                bundle.run_id,
+                task_id,
+                bundle.settings.pr,
+                worktree=bundle.worktree_root / bundle.run_id / task_id,
+            )
+        except PushRejected:
+            raise
         except Exception:
             return None
 
