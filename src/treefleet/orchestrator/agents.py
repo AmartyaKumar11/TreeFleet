@@ -54,7 +54,11 @@ _PLAN_INSTRUCTION = (
     "Every task edits at least one file. allowed_paths names the files that task edits. "
     "Do not add a task that only inspects, reviews, explores, reads, investigates, or runs tests or commands. "
     "Tests and lint run as checks after the edit. Put the relevant check names in check_ids. "
-    "Leave depends_on empty so independent tasks share one wave."
+    "Leave depends_on empty so independent tasks share one wave. "
+    "Tests for a behavior change belong in the SAME task as the code they test. "
+    "Never create a separate tests-only task for behavior that another task in the plan introduces. "
+    "Workers cannot see each other's code, and each task is merged on its own against the base branch, "
+    "so every task must be independently mergeable."
 )
 
 _COMPLEXITY_ALIASES = {"low": "trivial", "simple": "trivial", "medium": "moderate", "high": "complex"}
@@ -250,6 +254,75 @@ def plan_problems(plan: Plan, *, max_tasks: int = 6) -> str | None:
     if not reasons:
         return None
     return "; ".join(reasons)
+
+
+def _stem(path: str) -> str:
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    name = name.rsplit(".", 1)[0]
+    for prefix in ("test_",):
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+    return name.removesuffix("_test").removesuffix(".test").removesuffix(".spec")
+
+
+def merge_split_tests(plan: Plan) -> Plan:
+    """Fold a tests-only task into the task that edits the source it tests.
+
+    Workers start from the base branch and never see another task's code, so a tests-only task cannot
+    exercise behavior introduced by a sibling. Match is by file stem (tests/test_orders.py -> src/orders.py)
+    or by a source path named in the tests task's instructions. Both path sets are kept.
+    """
+    from treefleet.orchestrator.review import _test_file
+
+    tasks = list(plan.tasks)
+    changed = True
+    while changed:
+        changed = False
+        for tests in tasks:
+            if not all(_test_file(item) for item in tests.allowed_paths):
+                continue
+            for source in tasks:
+                if source.id == tests.id:
+                    continue
+                code = [item for item in source.allowed_paths if not _test_file(item)]
+                if not code:
+                    continue
+                stems = {_stem(item) for item in tests.allowed_paths}
+                named = any(item in tests.instructions for item in code)
+                if not (named or any(_stem(item) in stems for item in code)):
+                    continue
+                merged = source.model_copy(
+                    update={
+                        "instructions": f"{source.instructions}\n\n{tests.instructions}"[:4000],
+                        "allowed_paths": list(dict.fromkeys([*source.allowed_paths, *tests.allowed_paths]))[:20],
+                        "denied_paths": list(dict.fromkeys([*source.denied_paths, *tests.denied_paths]))[:20],
+                        "check_ids": list(dict.fromkeys([*source.check_ids, *tests.check_ids]))[:5],
+                        "acceptance": list(dict.fromkeys([*source.acceptance, *tests.acceptance]))[:8],
+                        "depends_on": [
+                            dep
+                            for dep in dict.fromkeys([*source.depends_on, *tests.depends_on])
+                            if dep not in {source.id, tests.id}
+                        ][:5],
+                    }
+                )
+                rebuilt = []
+                for task in tasks:
+                    if task.id == tests.id:
+                        continue
+                    if task.id == source.id:
+                        task = merged
+                    elif tests.id in task.depends_on:
+                        deps = [source.id if dep == tests.id else dep for dep in task.depends_on]
+                        task = task.model_copy(update={"depends_on": [d for d in dict.fromkeys(deps) if d != task.id]})
+                    rebuilt.append(task)
+                tasks = rebuilt
+                changed = True
+                break
+            if changed:
+                break
+    if len(tasks) == len(plan.tasks):
+        return plan
+    return plan.model_copy(update={"tasks": tasks})
 
 
 def assign_checks(plan: Plan, checks: dict[str, str]) -> Plan:
@@ -488,14 +561,16 @@ async def _plan_once(
             raise PlanRejected(f"plan rejected: {_path_hint(text) or again}") from None
     problem = plan_problems(plan, max_tasks=max_tasks)
     if problem is None:
-        return assign_checks(plan, available)
+        return assign_checks(merge_split_tests(plan), available)
     replan = (
         f"The plan was rejected: {problem}. "
         "Every task must edit a file. allowed_paths names that file. "
         "Every task needs acceptance: 2 to 5 short, testable bullets. "
         "Paths must be repo-relative. No .., no absolute paths, no .git, no .cursor, no .env. "
         "Do not start a title or instructions with inspect, review, explore, investigate, run, or check. "
-        "Leave depends_on empty. Return only the corrected JSON object.\n\n"
+        "Leave depends_on empty. Put tests for a behavior change in the same task as the code they test; "
+        "never a separate tests-only task for another task's code. Each task must be independently mergeable. "
+        "Return only the corrected JSON object.\n\n"
         f"{prompt}"
     )
     try:
@@ -506,7 +581,7 @@ async def _plan_once(
     problem = plan_problems(plan, max_tasks=max_tasks)
     if problem:
         raise PlanRejected(f"plan rejected: {problem}")
-    return assign_checks(plan, available)
+    return assign_checks(merge_split_tests(plan), available)
 
 
 def planner_choice(settings: Settings) -> tuple[str, str]:

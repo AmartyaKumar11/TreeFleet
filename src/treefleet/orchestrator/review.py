@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -193,6 +194,42 @@ def _test_diff(text: str) -> str:
     return "\n".join(kept)
 
 
+def shadowed_symbols(sources: dict[str, str]) -> list[str]:
+    """Names a Python test module defines at module level after importing the same name from src.
+
+    Catches the wrapper pattern: ``from src.orders import cancel_order as _cancel_order`` followed by
+    ``def cancel_order(...)`` that does its own validation, so tests never reach production code.
+    Conservative: only a same-name module-level def or class counts, and only for a name imported from
+    ``src`` or imported under an alias.
+    """
+    found: list[str] = []
+    for path, text in sources.items():
+        if not path.endswith(".py"):
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        imported: set[str] = set()
+        for node in tree.body:
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            from_src = node.level == 0 and (node.module or "").split(".")[0] == "src"
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                if from_src:
+                    imported.add(alias.asname or alias.name)
+                    imported.add(alias.name)
+                elif alias.asname and alias.asname != alias.name:
+                    imported.add(alias.name)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in imported and not node.name.startswith("test"):
+                    found.append(f"{path} defines {node.name}, shadowing the production symbol it imports")
+    return found
+
+
 def apply_rubric(
     verdict: ReviewVerdict,
     *,
@@ -201,6 +238,7 @@ def apply_rubric(
     empty_diff: bool,
     test_text: str,
     functions: list[str],
+    test_sources: dict[str, str] | None = None,
 ) -> ReviewVerdict:
     """Quality notes become suggestions. Only a real gap can revise or reject."""
     covered = _test_diff(test_text)
@@ -217,6 +255,8 @@ def apply_rubric(
         blockers.append("tests assert nothing")
     if uncovered:
         blockers.append("no coverage for " + ", ".join(uncovered))
+    for item in shadowed_symbols(test_sources or {}):
+        blockers.append(f"{item}; remove it and call the imported function")
     if blockers:
         kind = "reject" if checks_failed or outside_scope or empty_diff else "revise"
         changes = blockers if kind == "revise" else []
@@ -643,6 +683,20 @@ def gitops_snapshot(repo: Path, base: str, branch: str) -> str:
     return cleaned
 
 
+def _test_sources(repo: Path, result: WorkerResult) -> dict[str, str]:
+    """Full text of each Python test file the branch changed, read from git. Read-only."""
+    found: dict[str, str] = {}
+    for item in result.files_changed:
+        path = item.path
+        if not path.endswith(".py") or not _test_file(path):
+            continue
+        try:
+            found[path] = git_out(["show", f"{result.branch}:{path}"], repo)
+        except GitError:
+            continue
+    return found
+
+
 def _prompt(task: Any, result: WorkerResult, round_no: int, snapshot: str, note: str) -> str:
     checks = ", ".join(f"{item.name}:{'pass' if item.passed else 'fail'}" for item in result.checks) or "none"
     return (
@@ -826,6 +880,7 @@ async def _live_verdict(bundle: RunBundle, task: Any, result: WorkerResult, roun
         empty_diff=not result.files_changed,
         test_text=snapshot,
         functions=names,
+        test_sources=_test_sources(bundle.repo, result),
     )
 
 
