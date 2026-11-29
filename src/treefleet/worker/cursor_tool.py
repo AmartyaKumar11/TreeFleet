@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from crewai.tools import tool
 
 from treefleet.contracts import CursorUsage
-from treefleet.cursor_run import cursor_instruction, run_cursor
+from treefleet.cursor_run import PromptDeliveryError, cursor_instruction, run_cursor
 from treefleet.events import EventSink
 from treefleet.observability import cursor_span
 
@@ -28,6 +29,7 @@ def make_cursor_tool(
     files: list[str] | None = None,
     revision: str = "",
     saboteur: bool = False,
+    delivery_failures: list[str] | None = None,
 ):
     launched = 0
 
@@ -39,18 +41,23 @@ def make_cursor_tool(
             return '{"ok": false, "error": "cursor_code already ran twice. Call git_diff and return notes."}'
         launched += 1
         with cursor_span(model=model, task_id=task_id) as span:
-            result = run_cursor(
-                cli=cli,
-                worktree=worktree,
-                instruction=cursor_instruction(instruction, revision=revision, saboteur=saboteur),
-                allowed=allowed,
-                denied=denied,
-                model=model,
-                timeout_s=timeout_s,
-                sink=sink,
-                run_id=run_id,
-                task_id=task_id,
-            )
+            try:
+                result = run_cursor(
+                    cli=cli,
+                    worktree=worktree,
+                    instruction=cursor_instruction(instruction, revision=revision, saboteur=saboteur),
+                    allowed=allowed,
+                    denied=denied,
+                    model=model,
+                    timeout_s=timeout_s,
+                    sink=sink,
+                    run_id=run_id,
+                    task_id=task_id,
+                )
+            except PromptDeliveryError as exc:
+                if delivery_failures is not None:
+                    delivery_failures.append(str(exc))
+                return json.dumps({"ok": False, "error": "prompt delivery failed. Stop and return notes."})
             span.finish(
                 duration_s=result.duration_s,
                 usage=result.usage,

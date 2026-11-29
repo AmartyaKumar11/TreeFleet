@@ -47,6 +47,7 @@ from treefleet.worker.facts import reconcile_notes, summary_from_files
 
 cursor_usages: list[CursorUsage] = []
 cursor_notes: list[str] = []
+delivery_failures: list[str] = []
 cursor_files: list[str] = []
 last_reverted: list[str] = []
 tools_seen: list[str] = []
@@ -330,6 +331,7 @@ def build_agent(
     worktree: Path,
     usages: list[CursorUsage] | None = None,
     notes: list[str] | None = None,
+    delivery: list[str] | None = None,
 ) -> Agent:
     cli = Path(os.environ.get("TREEFLEET_CURSOR_CLI", "cursor-agent"))
     cursor = make_cursor_tool(
@@ -347,6 +349,7 @@ def build_agent(
         files=cursor_files,
         revision=envelope.revision_feedback or "",
         saboteur=envelope.saboteur,
+        delivery_failures=delivery,
     )
     fs_tools = _fs_tools(envelope, worktree)
     raw = MockLLM(model="mock") if os.environ.get("TREEFLEET_MOCK_LLM") else _deepseek()
@@ -565,11 +568,12 @@ def _run_task(envelope: WorkerTaskEnvelope, worktree: Path) -> WorkerResult:
     before = snapshot_main(main)
     cursor_usages.clear()
     cursor_notes.clear()
+    delivery_failures.clear()
     cursor_files.clear()
     last_reverted.clear()
     try:
         check_cursor_scope(worktree, run_id=envelope.run_id, sink=_sink(), task_id=envelope.task.id)
-        agent = build_agent(envelope, worktree, cursor_usages, cursor_notes)
+        agent = build_agent(envelope, worktree, cursor_usages, cursor_notes, delivery_failures)
     except ScopeViolation as exc:
         return _result(envelope, worktree, "failed", str(exc)[:2000], None, [], started)
     except TimeoutError as exc:
@@ -641,6 +645,11 @@ def _run_task(envelope: WorkerTaskEnvelope, worktree: Path) -> WorkerResult:
             )
         raise
     revert_out_of_scope(worktree, list(envelope.task.allowed_paths), list(envelope.task.denied_paths))
+    if delivery_failures:
+        return _with_usage(
+            _result(envelope, worktree, "failed", delivery_failures[0][:2000], None, [], started),
+            cursor_usages,
+        )
     if _main_changed(main, before):
         return _with_usage(
             _result(
