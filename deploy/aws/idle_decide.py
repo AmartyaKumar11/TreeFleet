@@ -15,6 +15,7 @@ class IdleInputs:
     has_agent_process: bool
     events_recent: bool
     boot_grace: bool  # uptime under 20 minutes
+    has_sentinel: bool = False  # systemd unit pr-sentinel.service is active
 
 
 def decide(inp: IdleInputs) -> str:
@@ -23,6 +24,9 @@ def decide(inp: IdleInputs) -> str:
         return "keep"
     if inp.uptime_minutes >= inp.max_uptime_hours * 60 and not inp.has_ui_connection:
         return "poweroff_max_uptime"
+    # A running PR Sentinel keeps the box up against the idle timer only. The uptime cap above still wins.
+    if inp.has_sentinel:
+        return "keep"
     if inp.minutes_since_active >= inp.idle_minutes:
         return "poweroff_idle"
     return "keep"

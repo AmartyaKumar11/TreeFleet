@@ -25,6 +25,11 @@ if pgrep -u treefleet -f 'cursor-agent|agent --|treefleet.worker.main' >/dev/nul
   has_agent=1
 fi
 
+has_sentinel=0
+if /bin/systemctl is-active --quiet pr-sentinel.service 2>/dev/null; then
+  has_sentinel=1
+fi
+
 events_recent=0
 if find "$STATE_DIR/runs" -type f -name 'events.jsonl' -mmin -10 2>/dev/null | grep -q .; then
   events_recent=1
@@ -36,7 +41,7 @@ if (( uptime_min < 20 )); then
 fi
 
 # Refresh last-active when any activity signal is present
-if (( has_ui == 1 || has_agent == 1 || events_recent == 1 || boot_grace == 1 )); then
+if (( has_ui == 1 || has_agent == 1 || events_recent == 1 || boot_grace == 1 || has_sentinel == 1 )); then
   echo "$now" >"$STAMP"
 fi
 
@@ -49,7 +54,7 @@ minutes_since=$(( (now - last) / 60 ))
 decision="$(
   IDLE_MINUTES="$IDLE_MINUTES" MAX_UPTIME_HOURS="$MAX_UPTIME_HOURS" \
   MINUTES_SINCE="$minutes_since" UPTIME_MIN="$uptime_min" \
-  HAS_UI="$has_ui" HAS_AGENT="$has_agent" EVENTS="$events_recent" GRACE="$boot_grace" \
+  HAS_UI="$has_ui" HAS_AGENT="$has_agent" EVENTS="$events_recent" GRACE="$boot_grace" SENTINEL="$has_sentinel" \
   python3 - <<'PY'
 import os
 import sys
@@ -66,12 +71,13 @@ inp = IdleInputs(
     has_agent_process=os.environ["HAS_AGENT"] == "1",
     events_recent=os.environ["EVENTS"] == "1",
     boot_grace=os.environ["GRACE"] == "1",
+    has_sentinel=os.environ["SENTINEL"] == "1",
 )
 print(decide(inp))
 PY
 )"
 
-logger -t treefleet-idle "decision=${decision} idle_min=${IDLE_MINUTES} since=${minutes_since} uptime_min=${uptime_min} ui=${has_ui} agent=${has_agent} events=${events_recent} grace=${boot_grace}"
+logger -t treefleet-idle "decision=${decision} idle_min=${IDLE_MINUTES} since=${minutes_since} uptime_min=${uptime_min} ui=${has_ui} agent=${has_agent} events=${events_recent} grace=${boot_grace} sentinel=${has_sentinel}"
 
 case "$decision" in
   keep)
