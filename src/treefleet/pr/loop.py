@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from treefleet.git.proofs import in_scope
 from treefleet.guards.text import redact
 from treefleet.pr.accept import classify_check, format_revision, parse_acceptance, revision_request
 from treefleet.pr.models import CheckRun, OpenPR, PRState, TrackedComment
@@ -37,6 +38,14 @@ class PollHooks:
     trusted: set[str] = field(default_factory=set)
     trust_problem: str = ""
     trust_checked: bool = False
+    # Names of the checks TreeFleet defines and runs (the configured check_ids). A failing check with
+    # any other name is third-party: it is logged and never starts a revision. None keeps the old
+    # behavior of treating every check as ours, and only a hand-built test hook leaves it None.
+    own_checks: frozenset[str] | None = None
+    # Vetting of a pushed revision: changed paths, the task's scope, and its acceptance bullets.
+    revision_paths: Callable[[str], list[str]] | None = None
+    task_scope: Callable[[str], tuple[list[str], list[str]]] | None = None
+    task_acceptance: Callable[[str], list[str]] | None = None
     events: list[tuple[str, str, dict[str, object]]] = field(default_factory=list)
 
     def note(self, kind: str, task_id: str, payload: dict[str, object]) -> None:
@@ -70,6 +79,39 @@ def _green(runs: tuple[CheckRun, ...]) -> bool:
     if not runs:
         return False
     return all(classify_check(status=item.status, conclusion=item.conclusion)[0] == "passing" for item in runs)
+
+
+def _is_own(name: str, own: frozenset[str]) -> bool:
+    """A check is ours when its name is a configured check id, alone or as the last part of 'workflow / job'."""
+    lowered = name.strip().lower()
+    last = lowered.rsplit(" / ", 1)[-1].strip()
+    return any(lowered == known.lower() or last == known.lower() for known in own)
+
+
+def failing_runs(state: PRState, hooks: PollHooks) -> tuple[list[CheckRun], list[CheckRun]]:
+    """Failing check runs split into (ours, third-party). With no configured set, every one is ours."""
+    failing = [
+        run for run in state.check_runs if classify_check(status=run.status, conclusion=run.conclusion)[0] == "failing"
+    ]
+    if hooks.own_checks is None:
+        return failing, []
+    own = hooks.own_checks
+    return [run for run in failing if _is_own(run.name, own)], [run for run in failing if not _is_own(run.name, own)]
+
+
+def _note_external(item: OpenPR, runs: list[CheckRun], state: PRState, hooks: PollHooks) -> None:
+    """Log each third-party failure once per head. Names and states only. A third party never starts a revision."""
+    for run in runs:
+        status = run.conclusion or run.status
+        key = f"{state.head_sha}:{run.name}:{status}"
+        if key in item.external_failures:
+            continue
+        item.external_failures.append(key)
+        hooks.note(
+            "pr.external_check_failed",
+            item.task_id,
+            {"number": item.number, "check": public_text(run.name)[:80], "status": public_text(status)[:40]},
+        )
 
 
 class PollItemError(Exception):
@@ -180,7 +222,13 @@ def _poll_item(
         _on_conflict(item, provider, policy, hooks)
         return
     if label == "failing" and state.head_sha == previous_head and item.checks != "revising":
-        _on_checks(item, provider, policy, hooks)
+        own_failed, external_failed = failing_runs(state, hooks)
+        _note_external(item, external_failed, state, hooks)
+        if own_failed:
+            _on_checks(item, provider, policy, hooks, failed=own_failed if hooks.own_checks is not None else None)
+            return
+        # Only third-party checks failed. Record the head's state and keep waiting; never revise.
+        _publish_checks(item, state, label, hooks, changed=head_changed or label_changed)
         return
     if (
         label == "passing"
@@ -366,6 +414,13 @@ def _satisfy(item: OpenPR, tracked: TrackedComment, provider: object, table: Rea
         except AcceptanceUnavailable as exc:
             _unavailable(item, tracked, hooks, exc.reason or "reviewer unavailable")
             return
+        problem = _vet_revision(item, hooks) if verdict == "satisfied" else ""
+        if problem:
+            tracked.rounds_used += 1
+            tracked.status = "needs_human"
+            tracked.reason = problem[:1800]
+            _hold_for_review(item, problem, hooks)
+            return
         tracked.rounds_used += 1
         tracked.reason = reason
         tracked.status = verdict
@@ -411,10 +466,60 @@ def _on_comment(item: OpenPR, comment: object, provider: object, table: Reaction
     _satisfy(item, tracked, provider, table, hooks)
 
 
-def _on_checks(item: OpenPR, provider: object, table: ReactionTable, hooks: PollHooks) -> None:
+def _vet_revision(item: OpenPR, hooks: PollHooks) -> str:
+    """Review a pushed revision against the task's own scope and acceptance bullets, not only its trigger.
+
+    Returns "" when it passes or nothing is configured, else a short public reason. The scope test is
+    plain code. The acceptance test asks the reviewer; an unavailable reviewer is logged and does not block,
+    because cost fails open.
+    """
+    if hooks.revision_paths is not None and hooks.task_scope is not None:
+        allowed, denied = hooks.task_scope(item.task_id)
+        outside = [path for path in hooks.revision_paths(item.task_id) if not in_scope(path, allowed, denied)]
+        if outside:
+            hooks.note(
+                "pr.revision_out_of_scope",
+                item.task_id,
+                {"number": item.number, "count": len(outside), "paths": [public_text(p)[:120] for p in outside[:5]]},
+            )
+            return f"revision changed {len(outside)} file(s) outside the task scope"
+    bullets = hooks.task_acceptance(item.task_id) if hooks.task_acceptance is not None else []
+    if bullets and hooks.judge is not None and not _reviewer_block(hooks):
+        criteria = "The revision must still satisfy every acceptance criterion:\n" + "\n".join(
+            f"- {b}" for b in bullets
+        )
+        try:
+            verdict, reason = _judge(item, criteria, _diff(item, hooks), hooks)
+        except AcceptanceUnavailable as exc:
+            hooks.note("pr.revision_review_skipped", item.task_id, {"number": item.number, "reason": exc.reason[:120]})
+            return ""
+        if verdict != "satisfied":
+            hooks.note("pr.revision_unsatisfied", item.task_id, {"number": item.number, "reason": reason[:120]})
+            return f"revision does not meet the acceptance criteria ({reason[:120]})"
+    return ""
+
+
+def _hold_for_review(item: OpenPR, reason: str, hooks: PollHooks) -> None:
+    item.status = "needs_review"
+    item.unresolved = True
+    item.pending_revision = False
+    item.last_failure = public_text(reason)[:1800]
+    hooks.note("pr.checks", item.task_id, {"status": "needs_review", "number": item.number, "reason": reason[:300]})
+
+
+def _on_checks(
+    item: OpenPR,
+    provider: object,
+    table: ReactionTable,
+    hooks: PollHooks,
+    failed: list[CheckRun] | None = None,
+) -> None:
     attempt = _attempt(item, "checks_failed")
     decision = resolve(Event.checks_failed, attempt, table)
-    summary = provider.get_failed_check_summary(item.number)  # type: ignore[attr-defined]
+    if failed is None:
+        summary = provider.get_failed_check_summary(item.number)  # type: ignore[attr-defined]
+    else:
+        summary = "\n".join(f"{run.name} {run.conclusion or run.status}" for run in failed)[:1800]
     item.checks = "failing"
     hooks.note("pr.checks", item.task_id, {"checks": "failing", "number": item.number, "attempt": attempt})
     if decision.action != Action.send_to_agent:
@@ -427,6 +532,10 @@ def _on_checks(item: OpenPR, provider: object, table: ReactionTable, hooks: Poll
     except CheckUnavailable:
         return
     if sha is None:
+        return
+    problem = _vet_revision(item, hooks)
+    if problem:
+        _hold_for_review(item, problem, hooks)
         return
     _post(item, provider, attempt, _diff(item, hooks), "not satisfied (a check failed)")
 

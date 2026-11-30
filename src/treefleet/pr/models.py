@@ -69,3 +69,4 @@ class OpenPR:
     comments: list[TrackedComment] = field(default_factory=list)
     pending_revision: bool = False
     opened_at: str = ""
+    external_failures: list[str] = field(default_factory=list)

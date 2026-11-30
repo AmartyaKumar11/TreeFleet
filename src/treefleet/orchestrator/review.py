@@ -1048,7 +1048,7 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
     import time
 
     from treefleet.git.merge import conflict_revision_feedback, merge_tip_into_task
-    from treefleet.pr.hooks import hooks_for_stage, task_diff
+    from treefleet.pr.hooks import hooks_for_stage, task_diff, task_paths
     from treefleet.pr.stage import drive, git_push
     from treefleet.sessions import note_stage, note_task
 
@@ -1212,6 +1212,22 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
         return task_diff(bundle.worktree_root / bundle.run_id / task_id)
 
     judge = bundle.pr_judge if bundle.pr_judge is not None else acceptance_judge(bundle.settings.models.fast)
+    # The checks TreeFleet itself defines and runs. Any other failing check is third-party.
+    own_checks = frozenset(name for row_id in branches for name in by_id[row_id].check_ids)
+
+    def revision_paths(task_id: str) -> list[str]:
+        injected = getattr(bundle, "pr_paths", None)
+        if injected is not None:
+            return list(injected(task_id))
+        return task_paths(bundle.worktree_root / bundle.run_id / task_id)
+
+    def task_scope(task_id: str) -> tuple[list[str], list[str]]:
+        return list(by_id[task_id].allowed_paths), list(by_id[task_id].denied_paths)
+
+    def task_acceptance(task_id: str) -> list[str]:
+        task = by_id[task_id]
+        return acceptance_for(task.acceptance, task.check_ids, task.instructions)
+
     hooks = hooks_for_stage(
         revise=revise,
         resolve_conflict=resolve_conflict,
@@ -1221,6 +1237,10 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
         login=str(getattr(bundle, "pr_login", "") or ""),
         provider=provider,
         settings=bundle.settings.pr,
+        own_checks=own_checks,
+        revision_paths=revision_paths,
+        task_scope=task_scope,
+        task_acceptance=task_acceptance,
     )
     opened, outcome = drive(
         rows,

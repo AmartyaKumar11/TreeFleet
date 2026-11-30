@@ -528,6 +528,15 @@ def _pr_watch(record: object, settings: object) -> int:
         return task_diff(Path(task_row.worktree))
 
     from treefleet.orchestrator.review import acceptance_judge
+    from treefleet.pr.hooks import task_paths
+    from treefleet.pr.safety import acceptance_for
+
+    def spec_of(task_id: str) -> TaskSpec:
+        return TaskSpec.model_validate(specs[task_id])
+
+    def paths_of(task_id: str) -> list[str]:
+        row = next((item for item in tasks if item.task_id == task_id), None)
+        return task_paths(Path(row.worktree)) if row is not None and row.worktree else []
 
     provider = GhProvider(settings.pr.repo)  # type: ignore[attr-defined]
     hooks = hooks_for_watch(
@@ -538,6 +547,12 @@ def _pr_watch(record: object, settings: object) -> int:
         diff=diff_of,
         provider=provider,
         settings=settings.pr,  # type: ignore[attr-defined]
+        own_checks=frozenset(name for raw in specs.values() for name in raw.get("check_ids", []) or []),
+        revision_paths=paths_of,
+        task_scope=lambda task_id: (list(spec_of(task_id).allowed_paths), list(spec_of(task_id).denied_paths)),
+        task_acceptance=lambda task_id: acceptance_for(
+            spec_of(task_id).acceptance, spec_of(task_id).check_ids, spec_of(task_id).instructions
+        ),
     )
     if hooks.trust_problem:
         for item in opened:

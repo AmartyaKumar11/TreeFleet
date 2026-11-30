@@ -22,6 +22,18 @@ def task_diff(worktree: Path) -> str:
     return proc.stdout
 
 
+def task_paths(worktree: Path) -> list[str]:
+    """Paths the last commit changed. Empty when the worktree has no parent commit."""
+    from treefleet.git.worktrees import run_git
+
+    if not worktree.is_dir():
+        return []
+    proc = run_git(["-c", "core.quotepath=false", "diff", "--name-only", "HEAD~1"], cwd=worktree)
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
 class _Reviewer:
     """Always callable. A missing judge fails closed instead of voting unsatisfied."""
 
@@ -50,6 +62,10 @@ def build_poll_hooks(
     login: str = "",
     provider: object | None = None,
     settings: PrSettings | None = None,
+    own_checks: frozenset[str] | None = None,
+    revision_paths: Callable[[str], list[str]] | None = None,
+    task_scope: Callable[[str], tuple[list[str], list[str]]] | None = None,
+    task_acceptance: Callable[[str], list[str]] | None = None,
 ) -> PollHooks:
     """Revise, resolve, judge, emit, diff, and the trusted login, in one place."""
     trusted: set[str] = set()
@@ -81,6 +97,10 @@ def build_poll_hooks(
         trusted=trusted,
         trust_problem=problem,
         trust_checked=checked,
+        own_checks=own_checks,
+        revision_paths=revision_paths,
+        task_scope=task_scope,
+        task_acceptance=task_acceptance,
     )
 
 
@@ -94,6 +114,10 @@ def hooks_for_stage(
     login: str = "",
     provider: object | None = None,
     settings: PrSettings | None = None,
+    own_checks: frozenset[str] | None = None,
+    revision_paths: Callable[[str], list[str]] | None = None,
+    task_scope: Callable[[str], tuple[list[str], list[str]]] | None = None,
+    task_acceptance: Callable[[str], list[str]] | None = None,
 ) -> PollHooks:
     """In-run poller entry. Same builder as `pr watch`."""
     return build_poll_hooks(
@@ -105,6 +129,10 @@ def hooks_for_stage(
         login=login,
         provider=provider,
         settings=settings,
+        own_checks=own_checks,
+        revision_paths=revision_paths,
+        task_scope=task_scope,
+        task_acceptance=task_acceptance,
     )
 
 
@@ -118,6 +146,10 @@ def hooks_for_watch(
     login: str = "",
     provider: object | None = None,
     settings: PrSettings | None = None,
+    own_checks: frozenset[str] | None = None,
+    revision_paths: Callable[[str], list[str]] | None = None,
+    task_scope: Callable[[str], tuple[list[str], list[str]]] | None = None,
+    task_acceptance: Callable[[str], list[str]] | None = None,
 ) -> PollHooks:
     """`pr watch` entry. Same builder as the in-run poller."""
     return build_poll_hooks(
@@ -129,4 +161,8 @@ def hooks_for_watch(
         login=login,
         provider=provider,
         settings=settings,
+        own_checks=own_checks,
+        revision_paths=revision_paths,
+        task_scope=task_scope,
+        task_acceptance=task_acceptance,
     )
