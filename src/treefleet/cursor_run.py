@@ -40,6 +40,25 @@ def _fingerprint(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _digest(text: str) -> dict[str, object]:
+    return {"chars": len(text), "sha256": _fingerprint(text)}
+
+
+def delivery_evidence(planned: str, passed: str, delivered: str, built: str) -> dict[str, object]:
+    """Length and SHA-256 of each stage of one instruction. Hashes and lengths only, never content.
+
+    planned: the instruction in the plan. passed: the text given to cursor_code. delivered: the last argv
+    element handed to the operating system. built: the prompt build_prompt made. Equal digests across
+    stages prove nothing was cut; a difference shows where it was.
+    """
+    return {
+        "planned": _digest(planned),
+        "passed": _digest(passed),
+        "delivered": _digest(delivered),
+        "delivered_matches_built": delivered == built,
+    }
+
+
 def build_prompt(allowed: list[str], denied: list[str], instruction: str) -> str:
     """Header plus the full instruction. Nothing is sliced."""
     header = (
@@ -449,9 +468,28 @@ def run_cursor(
     sink: EventSink | None = None,
     run_id: str | None = None,
     task_id: str | None = None,
+    planned_instruction: str | None = None,
+    passed_instruction: str | None = None,
 ) -> CursorRunResult:
     prompt = build_prompt(allowed, denied, instruction)
     argv = command_for(cli, worktree, model, prompt)
+    if sink is not None and run_id:
+        # Written before the check so a refused delivery still leaves its evidence.
+        sink.emit_sync(
+            RunEvent(
+                run_id=run_id,
+                seq=0,
+                source="worker",
+                type="prompt.delivery",
+                task_id=task_id,
+                payload=delivery_evidence(
+                    instruction if planned_instruction is None else planned_instruction,
+                    instruction if passed_instruction is None else passed_instruction,
+                    argv[-1] if argv else "",
+                    prompt,
+                ),
+            )
+        )
     verify_delivery(argv, prompt)
     started = time.monotonic()
     proc = subprocess.Popen(

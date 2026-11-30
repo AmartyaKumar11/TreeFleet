@@ -350,6 +350,7 @@ def build_agent(
         revision=envelope.revision_feedback or "",
         saboteur=envelope.saboteur,
         delivery_failures=delivery,
+        planned=envelope.task.instructions,
     )
     fs_tools = _fs_tools(envelope, worktree)
     raw = MockLLM(model="mock") if os.environ.get("TREEFLEET_MOCK_LLM") else _deepseek()

@@ -30,6 +30,7 @@ def make_cursor_tool(
     revision: str = "",
     saboteur: bool = False,
     delivery_failures: list[str] | None = None,
+    planned: str | None = None,
 ):
     launched = 0
 
@@ -53,6 +54,8 @@ def make_cursor_tool(
                     sink=sink,
                     run_id=run_id,
                     task_id=task_id,
+                    planned_instruction=planned,
+                    passed_instruction=instruction,
                 )
             except PromptDeliveryError as exc:
                 if delivery_failures is not None:
