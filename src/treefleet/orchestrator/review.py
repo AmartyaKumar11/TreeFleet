@@ -268,6 +268,51 @@ def shadowed_symbols(sources: dict[str, str]) -> list[str]:
     return found
 
 
+_MIN_TARGET = 3
+
+
+def defined_functions(sources: dict[str, str]) -> set[str]:
+    """Names of every function or method defined in the given Python sources. Syntax errors are skipped."""
+    found: set[str] = set()
+    for text in sources.values():
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found.add(node.name)
+    return found
+
+
+def repo_functions(repo: Path, base_ref: str) -> set[str]:
+    """Functions and methods defined in the repo's non-test Python source at the task's base commit."""
+    try:
+        listing = git_out(["ls-tree", "-r", "--name-only", base_ref], repo)
+    except GitError:
+        return set()
+    sources: dict[str, str] = {}
+    for path in listing.splitlines():
+        if not path.endswith(".py") or _test_file(path):
+            continue
+        try:
+            sources[path] = git_out(["show", f"{base_ref}:{path}"], repo)
+        except GitError:
+            continue
+    return defined_functions(sources)
+
+
+def coverage_targets(instructions: str, defined: set[str]) -> list[str]:
+    """Backticked names that are real functions or methods in the repo. Parameters, variables, literals,
+    file names and dotted paths never resolve, and names under three characters are ignored."""
+    names = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", instructions)
+    seen: list[str] = []
+    for name in names:
+        if len(name) >= _MIN_TARGET and name in defined and name not in seen:
+            seen.append(name)
+    return seen
+
+
 def apply_rubric(
     verdict: ReviewVerdict,
     *,
@@ -923,7 +968,7 @@ async def _live_verdict(bundle: RunBundle, task: Any, result: WorkerResult, roun
     outside = any(
         not in_scope(item.path, list(task.allowed_paths), list(task.denied_paths)) for item in result.files_changed
     )
-    names = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", task.instructions)
+    names = coverage_targets(task.instructions, repo_functions(bundle.repo, bundle.request.base_ref))
     bullets = acceptance_for(task.acceptance, task.check_ids, task.instructions)
     # At most one revision round per task may come from the literal check. After that it is advice.
     unmet = missing_literals(bullets, snapshot)
