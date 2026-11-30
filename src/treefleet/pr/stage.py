@@ -119,7 +119,7 @@ def drive(
     now: Callable[[], float] = time.monotonic,
     deadline: float | None = None,
 ) -> tuple[list[OpenPR], str]:
-    """Push, open, and poll. Returns the pull requests and done or timed_out."""
+    """Push, open, and poll. Returns the pull requests and done, timed_out, pr_poll_failed or watch_skipped."""
     if not settings.enabled:
         return [], "done"
     blocked = external_hook_block(settings, list(hook_hosts or []))
@@ -160,6 +160,7 @@ def drive(
             plan=task.get("plan", ""),
             acceptance=[line for line in task.get("acceptance", "").split("\n") if line.strip()],
         )
+
         def on_retry(attempt: int, reason_class: str) -> None:
             hooks.note(
                 "pr.open_retry",
@@ -203,6 +204,11 @@ def drive(
         if getattr(pr, "adopted", False):
             opened_payload["adopted"] = True
         hooks.note("pr.opened", task_id, opened_payload)
+    if not settings.watch:
+        # Demo and hand-off mode: the pull requests are open, so stop here and let the report list them.
+        for item in opened:
+            hooks.note("pr.watch_skipped", item.task_id, {"number": item.number, "url": item.url})
+        return opened, "watch_skipped"
     outcome = poll_until(
         opened,
         provider,
@@ -236,7 +242,16 @@ def poll_until(
     consecutive = 0
     while awaiting(opened):
         try:
-            poll_once(opened, provider, trusted=known, auto_merge=settings.auto_merge, hooks=hooks)
+            poll_once(
+                opened,
+                provider,
+                trusted=known,
+                auto_merge=settings.auto_merge,
+                hooks=hooks,
+                # A stage handed an already-passed deadline still gets one look at its pull requests.
+                deadline=end if now() < end else None,
+                now=now,
+            )
         except Exception as exc:
             consecutive += 1
             task_id = exc.task_id if isinstance(exc, PollItemError) else ""

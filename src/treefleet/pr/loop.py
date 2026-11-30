@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -46,6 +48,8 @@ class PollHooks:
     revision_paths: Callable[[str], list[str]] | None = None
     task_scope: Callable[[str], tuple[list[str], list[str]]] | None = None
     task_acceptance: Callable[[str], list[str]] | None = None
+    # Seconds left before the stage deadline, or None for no limit. poll_once sets it from its deadline.
+    remaining: Callable[[], float | None] | None = None
     events: list[tuple[str, str, dict[str, object]]] = field(default_factory=list)
 
     def note(self, kind: str, task_id: str, payload: dict[str, object]) -> None:
@@ -136,11 +140,21 @@ def poll_once(
     table: ReactionTable | None = None,
     auto_merge: bool = False,
     hooks: PollHooks,
+    deadline: float | None = None,
+    now: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Read get_pr and list_comments only for numbers in `opened`."""
+    """Read get_pr and list_comments only for numbers in `opened`.
+
+    With a deadline, it is checked before each pull request. Past it, the rest are marked needs_review
+    and left alone. The same deadline bounds every revision through hooks.remaining.
+    """
     policy = table or default_table()
+    hooks.remaining = None if deadline is None else (lambda: deadline - now())
     for item in opened:
         if item.status in _DONE:
+            continue
+        if deadline is not None and now() >= deadline:
+            _deadline_hold(item, hooks, "stage deadline reached before this pull request was polled")
             continue
         try:
             _poll_item(item, provider, trusted=trusted, policy=policy, auto_merge=auto_merge, hooks=hooks)
@@ -148,6 +162,37 @@ def poll_once(
             _push_rejected(item, exc, hooks)
         except Exception as exc:
             raise PollItemError(item.task_id, exc) from exc
+
+
+class DeadlineReached(RuntimeError):
+    """The stage deadline left no time for a revision. This is not a revision round."""
+
+
+def _deadline_hold(item: OpenPR, hooks: PollHooks, reason: str) -> None:
+    """Out of time. Mark the pull request for a person and say why. Never a revision round."""
+    item.status = "needs_review"
+    item.unresolved = True
+    item.pending_revision = False
+    item.last_failure = reason[:1800]
+    hooks.note("pr.deadline_reached", item.task_id, {"number": item.number, "reason": reason[:300]})
+
+
+def _bounded[T](hooks: PollHooks, call: Callable[[], T]) -> T:
+    """Run a revision hook inside the time that is left. Raises DeadlineReached when none is or it runs out."""
+    left = hooks.remaining() if hooks.remaining is not None else None
+    if left is None:
+        return call()
+    if left <= 0:
+        raise DeadlineReached("no time left to start a revision")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(call)
+    try:
+        return future.result(timeout=left)
+    except concurrent.futures.TimeoutError as exc:
+        raise DeadlineReached("the stage deadline passed during the revision") from exc
+    finally:
+        # Never wait for a revision that overran. The worker is cleaned up by its own timeouts.
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _push_rejected(item: OpenPR, exc: PushRejected, hooks: PollHooks) -> None:
@@ -315,7 +360,10 @@ def _revise(item: OpenPR, feedback: str, provider: object, hooks: PollHooks, *, 
     item.pending_revision = True
     hooks.note("pr.revision_started", item.task_id, {"attempt": attempt, "number": item.number})
     try:
-        new_sha = hooks.revise(item.task_id, feedback)
+        new_sha = _bounded(hooks, lambda: hooks.revise(item.task_id, feedback))
+    except DeadlineReached as exc:
+        _deadline_hold(item, hooks, str(exc))
+        raise
     except (WorkerStartFailed, PushRejected):
         item.pending_revision = False
         raise
@@ -388,7 +436,7 @@ def _satisfy(item: OpenPR, tracked: TrackedComment, provider: object, table: Rea
         feedback = revision_request(tracked.body, reason=tracked.reason)
         try:
             sha = _revise(item, feedback, provider, hooks, attempt=tracked.rounds_used + 1)
-        except CheckUnavailable:
+        except (CheckUnavailable, DeadlineReached):
             return
         except WorkerStartFailed as exc:
             tracked.status = "needs_human"
@@ -529,7 +577,7 @@ def _on_checks(
     item.checks = "revising"
     try:
         sha = _revise(item, delimited_feedback(summary or "a check failed"), provider, hooks, attempt=attempt)
-    except CheckUnavailable:
+    except (CheckUnavailable, DeadlineReached):
         return
     if sha is None:
         return
@@ -554,7 +602,11 @@ def _on_conflict(item: OpenPR, provider: object, table: ReactionTable, hooks: Po
     hooks.note(
         "pr.revision_started", item.task_id, {"attempt": attempt, "number": item.number, "reason": "merge_conflict"}
     )
-    new_sha = hooks.resolve_conflict(item.task_id)
+    try:
+        new_sha = _bounded(hooks, lambda: hooks.resolve_conflict(item.task_id))
+    except DeadlineReached as exc:
+        _deadline_hold(item, hooks, str(exc))
+        return
     if not new_sha:
         hooks.note(
             "pr.revision_failed",

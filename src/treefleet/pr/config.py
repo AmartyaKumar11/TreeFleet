@@ -21,6 +21,8 @@ class PrSettings(BaseModel):
     max_wait_minutes: int = Field(default=60, ge=1, le=24 * 60)
     trusted_commenters: tuple[str, ...] = ()
     auto_merge: bool = False
+    # False returns right after the pull requests open. True keeps polling until max_wait_minutes.
+    watch: bool = True
     allow_external_hooks: bool = False
 
     @model_validator(mode="after")

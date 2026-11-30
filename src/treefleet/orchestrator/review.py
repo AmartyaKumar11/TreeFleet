@@ -28,7 +28,7 @@ from treefleet.orchestrator.agents import (
     read_plan,
     read_results,
 )
-from treefleet.pr.safety import PushRejected, acceptance_for
+from treefleet.pr.safety import PushRejected, acceptance_for, public_text
 from treefleet.reactions import Action, Decision, Event, ReactionTable, default_table, reaction_payload, resolve
 
 # One re-dispatch by default. treefleet.toml [revise] max_rounds is the live value.
@@ -1260,6 +1260,9 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
         note_stage(bundle, "timed_out")
     elif outcome == "pr_poll_failed":
         note_stage(bundle, "pr_poll_failed")
+    bundle.pr_lines = [
+        f"Pull request {item.task_id}: {public_text(item.url)} ({item.status}, checks {item.checks})" for item in opened
+    ]
     for item in opened:
         note_task(
             bundle,

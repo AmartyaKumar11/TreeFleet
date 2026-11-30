@@ -160,6 +160,8 @@ class RunBundle:
         self.pr_deadline: float | None = None
         self.pr_login: str = ""
         self.pr_hook_hosts: list[str] = []
+        # One public line per pull request this run opened. The report lists them.
+        self.pr_lines: list[str] = []
 
 
 def _phase(bundle: RunBundle, name: str, duration_s: float) -> None:
@@ -872,6 +874,8 @@ def build_report(
             notes.append(("reverted generated artifacts: " + ", ".join(result.reverted_generated))[:300])
     if results and not any(item.brain_usage_reported for item in results):
         notes.append("worker usage not reported: CrewAI token_usage and the LiteLLM callback were empty"[:300])
+    pr_lines = [line[:300] for line in getattr(bundle, "pr_lines", [])]
+    notes = [*notes[: max(0, 20 - len(pr_lines))], *pr_lines]
     jev = getattr(bundle, "jev", None)
     calls = jev.calls if jev is not None else bundle.jev_calls
     tokens = jev.input_tokens if jev is not None else bundle.jev_tokens
