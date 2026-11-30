@@ -152,6 +152,7 @@ def drive(
             raise
         body = pr_body(
             goal=task.get("goal", ""),
+            purpose=task.get("purpose", ""),
             scope=task.get("scope", ""),
             verdict=task.get("verdict", ""),
             checks=task.get("checks", ""),

@@ -28,7 +28,7 @@ from treefleet.orchestrator.agents import (
     read_plan,
     read_results,
 )
-from treefleet.pr.safety import PushRejected, acceptance_for, public_text
+from treefleet.pr.safety import PushRejected, acceptance_for, public_text, task_purpose
 from treefleet.reactions import Action, Decision, Event, ReactionTable, default_table, reaction_payload, resolve
 
 # One re-dispatch by default. treefleet.toml [revise] max_rounds is the live value.
@@ -1078,6 +1078,7 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
                 "id": task_id,
                 "title": task.title,
                 "goal": plan.goal,
+                "purpose": task_purpose(task.title, task.instructions),
                 "plan": f"{task.title}. {task.instructions}",
                 "acceptance": "\n".join(acceptance_for(task.acceptance, task.check_ids, task.instructions)),
                 "scope": ", ".join(task.allowed_paths),
