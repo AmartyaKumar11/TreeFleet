@@ -149,6 +149,9 @@ class RunRequest(_Model):
     pr_base: Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9._/\-]+$")] | None = (
         None
     )
+    # Set by the caller that resolved the base: its human name (for example origin/main) and whether origin was fetched.
+    base_label: Annotated[str, StringConstraints(max_length=200)] | None = None
+    base_fetched: bool = False
     max_workers: int = Field(default=3, ge=1, le=6)
     checks: dict[Slug, Annotated[str, StringConstraints(min_length=1, max_length=300)]] = Field(
         default_factory=dict, max_length=8

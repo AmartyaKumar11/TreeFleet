@@ -70,6 +70,9 @@ class RunRecord(BaseModel):
     routing_mode: str
     plan_approval: bool = True
     python: str = ""
+    base_label: str = ""
+    base_fetched: bool = False
+    base_note: str = ""
     stage: str
     orchestrator_pid: int
     orchestrator_started: float
@@ -173,11 +176,15 @@ class RunStore:
         started: float,
         plan_approval: bool = True,
         python: str = "",
+        base_label: str = "",
+        base_fetched: bool = False,
     ) -> RunStore:
         record = RunRecord(
             run_id=run_id,
             repo=repo,
             base_sha=base_sha,
+            base_label=base_label,
+            base_fetched=base_fetched,
             goal=goal,
             routing_mode=routing_mode,
             plan_approval=plan_approval,
@@ -214,6 +221,12 @@ class RunStore:
             if self.record.stage == "cancelled" and stage not in TERMINAL:
                 stage = "cancelled"
             self.record = self.record.model_copy(update={"stage": stage, "updated_at": _iso()})
+            self._write()
+
+    def set_base_note(self, note: str) -> None:
+        with self._lock:
+            self._preserve()
+            self.record = self.record.model_copy(update={"base_note": note[:300], "updated_at": _iso()})
             self._write()
 
     def set_plan(self, plan: dict[str, Any]) -> None:
@@ -295,6 +308,12 @@ def remember_plan(bundle: Any, plan: Any) -> None:
         return
     payload = plan.model_dump(mode="json") if hasattr(plan, "model_dump") else dict(plan)
     store.set_plan(payload)
+
+
+def note_base(bundle: Any, note: str) -> None:
+    store = getattr(bundle, "store", None)
+    if store is not None:
+        store.set_base_note(note)
 
 
 def note_task(bundle: Any, task_id: str, **fields: Any) -> None:

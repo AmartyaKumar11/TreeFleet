@@ -14,7 +14,7 @@ from typing import Any
 import psutil
 
 from treefleet.config import Settings
-from treefleet.contracts import FinalReport, Plan, RunRequest
+from treefleet.contracts import FinalReport, Plan, RunEvent, RunRequest
 from treefleet.events import EventSink
 from treefleet.git.canary import CANARY_NAME
 from treefleet.git.worktrees import GitError, kill_tree, list_worktrees, prepare_repo, remove_worktree
@@ -60,6 +60,12 @@ class LiveSink(EventSink):
         stored = super().emit_sync(event)
         if stored.type == "model_selected":
             print(f"model {stored.task_id} {stored.payload.get('model')}", flush=True)
+        elif stored.type == "run.base":
+            print(
+                f"base {stored.payload.get('ref')} {str(stored.payload.get('sha') or '')[:7]} "
+                f"fetched {bool(stored.payload.get('fetched'))}",
+                flush=True,
+            )
         elif stored.type == "worker.exited":
             raw = stored.payload.get("files") or []
             files = raw if isinstance(raw, list) else []
@@ -135,6 +141,8 @@ async def run_pipeline(
         plan_approval=request.plan_approval,
         pid=os.getpid(),
         started=psutil.Process().create_time(),
+        base_label=request.base_label or request.base_ref,
+        base_fetched=request.base_fetched,
     )
     store.start_heartbeat()
     bundle = RunBundle(
@@ -152,6 +160,19 @@ async def run_pipeline(
     )
     bundle.store = store
     bundle.started = time.monotonic()
+    bundle.sink.emit_sync(
+        RunEvent(
+            run_id=run_id,
+            seq=0,
+            source="git",
+            type="run.base",
+            payload={
+                "ref": request.base_label or request.base_ref,
+                "sha": base_sha,
+                "fetched": request.base_fetched,
+            },
+        )
+    )
     bundle.jev = _jev_for(bundle)
     blocked = _screen_input(bundle)
     if blocked is not None:
@@ -224,7 +245,6 @@ async def run_pipeline(
         return RunOutcome(1, None, state, run_id, "run finished without a report")
     if store.record.stage not in {"timed_out", "pr_poll_failed"}:
         store.set_stage("done")
-    from treefleet.contracts import RunEvent
     from treefleet.reactions import Event, reaction_payload, resolve
 
     done = resolve(Event.run_done, 1, bundle.settings.reactions)

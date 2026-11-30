@@ -8,6 +8,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from treefleet.git.refs import BaseDrift
 from treefleet.pr.config import PrSettings
 from treefleet.pr.loop import (
     _POLL_BACKOFF_S,
@@ -118,8 +119,14 @@ def drive(
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], float] = time.monotonic,
     deadline: float | None = None,
+    base_check: Callable[[], BaseDrift | None] | None = None,
 ) -> tuple[list[OpenPR], str]:
-    """Push, open, and poll. Returns the pull requests and done, timed_out, pr_poll_failed or watch_skipped."""
+    """Push, open, and poll. Returns the pull requests and done, timed_out, pr_poll_failed or watch_skipped.
+
+    ``base_check`` runs once before the first push. When it reports that the base branch moved after the run
+    started, every task gets a ``pr.base_behind`` event and every pull request body carries the same note. The
+    branches are not rebased and the pull requests are still opened.
+    """
     if not settings.enabled:
         return [], "done"
     blocked = external_hook_block(settings, list(hook_hosts or []))
@@ -139,6 +146,20 @@ def drive(
         for task in tasks:
             hooks.note("pr.trust_unresolved", task["id"], {"reason": problem})
         return [], "needs_review"
+    drift: BaseDrift | None = None
+    if base_check is not None:
+        try:
+            drift = base_check()
+        except Exception:
+            drift = None
+    base_note = drift.detail if drift is not None else ""
+    if drift is not None:
+        for task in tasks:
+            hooks.note(
+                "pr.base_behind",
+                task["id"],
+                {"note": drift.note, "detail": drift.detail, "behind": drift.behind, "base": drift.base},
+            )
     opened: list[OpenPR] = []
     for task in tasks:
         task_id = task["id"]
@@ -160,6 +181,7 @@ def drive(
             task_id=task_id,
             plan=task.get("plan", ""),
             acceptance=[line for line in task.get("acceptance", "").split("\n") if line.strip()],
+            base_note=base_note,
         )
 
         def on_retry(attempt: int, reason_class: str) -> None:

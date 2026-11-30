@@ -116,6 +116,23 @@ def rows_for_run(rows: list[dict[str, Any]], run_id: str) -> list[dict[str, Any]
     return [row for row in rows if str(row.get("branch") or "").startswith(prefix)]
 
 
+def _run_base(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """The base this run branched from, for the header: ref name, short sha, whether origin was fetched, drift note."""
+    found: dict[str, Any] = {}
+    for item in events:
+        kind = str(item.get("type") or "")
+        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        if kind == "run.base" and "ref" not in found:
+            found["ref"] = str(payload.get("ref") or "")
+            found["sha"] = str(payload.get("sha") or "")[:7]
+            found["fetched"] = bool(payload.get("fetched"))
+        elif kind == "pr.base_behind":
+            found["note"] = str(payload.get("note") or "")
+    if found and "note" not in found:
+        found["note"] = ""
+    return found
+
+
 def worktree_rows(repo: Path, base_sha: str = "HEAD") -> list[dict[str, Any]]:
     """Worktrees other than the main checkout.
 
@@ -227,6 +244,8 @@ class Board:
         base_ref: str = "HEAD",
         pr_base: str | None = None,
         base_sha: str | None = None,
+        base_label: str | None = None,
+        base_fetched: bool = False,
     ) -> str:
         run_id = secrets.token_hex(4)
         sha = base_sha or run_git(["rev-parse", "--verify", f"{base_ref}^{{commit}}"], cwd=self.repo).stdout.strip()
@@ -252,6 +271,8 @@ class Board:
                 goal=goal,
                 repo=str(self.repo),
                 base_ref=base_ref,
+                base_label=base_label,
+                base_fetched=base_fetched,
                 pr_base=pr_base,
                 worker_model=worker_model,
                 plan_approval=plan_approval,
@@ -330,6 +351,9 @@ class Board:
             "stages": list(_STAGES),
             "runs": self.run_catalog(),
         }
+        base = _run_base(events)
+        if base:
+            body["base"] = base
         if any(str(item.get("type") or "").startswith("pr.") for item in events):
             body["pr_mode"] = True
             body["pr_repo"] = self.settings.pr.repo
@@ -541,7 +565,7 @@ def create_app(
         if not screen.decision.allowed:
             return JSONResponse({"error": "input blocked"}, status_code=400)
 
-        from treefleet.git.refs import RefNameError, prepare_base_ref, validate_ref_name
+        from treefleet.git.refs import RefNameError, validate_ref_name
 
         raw_base = payload.get("base_ref", "HEAD")
         try:
@@ -557,14 +581,23 @@ def create_app(
             except RefNameError as exc:
                 return JSONResponse({"error": f"invalid pr_base: {exc}"}, status_code=400)
 
+        from treefleet.git.refs import pr_base_for, resolve_base
+
+        allow_stale = bool(payload.get("allow_stale")) or bool(getattr(settings, "allow_stale_base", False))
         try:
-            effective_ref, base_sha = prepare_base_ref(repo, base_ref)
+            resolved = resolve_base(
+                repo,
+                base_ref,
+                pr_base=pr_base_for(settings, pr_base),
+                allow_stale=allow_stale,
+            )
         except RefNameError as exc:
             return JSONResponse({"error": f"invalid base_ref: {exc}"}, status_code=400)
         except RuntimeError as exc:
             text = str(exc)
-            status = 502 if "could not fetch" in text else 400
+            status = 502 if ("fetch" in text) else 400
             return JSONResponse({"error": text}, status_code=status)
+        effective_ref, base_sha = resolved.ref, resolved.sha
 
         model = str(payload.get("worker_model") or "router")
         approval = bool(payload.get("plan_approval", True))
@@ -575,6 +608,8 @@ def create_app(
             base_ref=effective_ref,
             pr_base=pr_base,
             base_sha=base_sha,
+            base_label=resolved.label,
+            base_fetched=resolved.fetched,
         )
         return JSONResponse({"run_id": run_id})
 

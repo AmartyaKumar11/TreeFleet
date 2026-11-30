@@ -681,6 +681,16 @@ def _run(argv: list[str]) -> int:
     )
     parser.add_argument("--yes", action="store_true", help="accept detected checks without asking")
     parser.add_argument("--no-checks", action="store_true", help="do not run detected checks")
+    parser.add_argument(
+        "--base",
+        default="HEAD",
+        help="branch to start from; HEAD means [pr].base when PRs are on, else origin's default branch",
+    )
+    parser.add_argument(
+        "--allow-stale",
+        action="store_true",
+        help="branch from the local copy when origin cannot be fetched (it may be old)",
+    )
     parser.add_argument("--check", action="append", default=[], help="name=command, repeatable")
     parser.add_argument("--python", default=None, help="interpreter for detected python checks")
     parser.add_argument(
@@ -719,9 +729,29 @@ def _run(argv: list[str]) -> int:
         parsed.python,
         Path(settings.worktree_root),
     )
+    from treefleet.git.refs import RefNameError, pr_base_for, resolve_base
+
+    base_fields: dict[str, object] = {}
+    if (repo / ".git").exists():
+        try:
+            resolved = resolve_base(
+                repo,
+                parsed.base,
+                pr_base=pr_base_for(settings),
+                allow_stale=bool(parsed.allow_stale or settings.allow_stale_base),
+            )
+        except (RefNameError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        base_fields = {
+            "base_ref": resolved.ref,
+            "base_label": resolved.label,
+            "base_fetched": resolved.fetched,
+        }
     request = RunRequest(
         goal=parsed.goal,
         repo=str(repo),
+        **base_fields,  # type: ignore[arg-type]
         worker_model=worker_model,
         plan_approval=not parsed.no_approval,
         include_needs_review=parsed.include_needs_review,

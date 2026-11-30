@@ -125,6 +125,7 @@ class Settings(_Strict):
     revise: Revise = Field(default_factory=Revise)
     reactions: ReactionTable = Field(default_factory=default_table)
     pr: PrSettings = Field(default_factory=default_pr)
+    allow_stale_base: bool = False
     worktree_root: str
     orchestrator_python: str
     worker_python: str

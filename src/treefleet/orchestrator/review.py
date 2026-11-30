@@ -1153,9 +1153,10 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
     import time
 
     from treefleet.git.merge import conflict_revision_feedback, merge_tip_into_task
+    from treefleet.git.refs import BaseDrift, check_base_drift
     from treefleet.pr.hooks import hooks_for_stage, task_diff, task_paths
     from treefleet.pr.stage import drive, git_push
-    from treefleet.sessions import note_stage, note_task
+    from treefleet.sessions import note_base, note_stage, note_task
 
     note_stage(bundle, "awaiting_prs")
     plan = read_plan(ctx.session.state)
@@ -1348,6 +1349,19 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
         task_scope=task_scope,
         task_acceptance=task_acceptance,
     )
+
+    def base_check() -> BaseDrift | None:
+        injected = getattr(bundle, "pr_base_check", None)
+        if injected is not None:
+            found = injected()
+        else:
+            store = getattr(bundle, "store", None)
+            started = store.record.base_sha if store is not None else ""
+            found = check_base_drift(bundle.repo, started, bundle.settings.pr.base)
+        if found is not None:
+            note_base(bundle, found.detail)
+        return found
+
     opened, outcome = drive(
         rows,
         provider,
@@ -1355,6 +1369,7 @@ async def _run_pr(bundle: RunBundle, ctx: Any) -> dict[str, Any]:
         bundle.settings.pr,
         run_id=bundle.run_id,
         remote_url=remote_url,
+        base_check=base_check,
         push=_pr_push(bundle),
         login=str(getattr(bundle, "pr_login", "") or ""),
         hook_hosts=list(getattr(bundle, "pr_hook_hosts", []) or []),

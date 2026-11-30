@@ -627,6 +627,13 @@ function runStatusMeta(item, data) {
   return { cls: statusClass(key), label: statusLabel(key), key, token: statusToken(key) };
 }
 
+function runBaseText(base) {
+  if (!base || !base.sha) return "";
+  const name = sanitizeBidi(base.ref || "base");
+  const note = base.note ? ` (${sanitizeBidi(base.note)})` : "";
+  return ` · run base ${name} @ ${sanitizeBidi(base.sha)}${base.fetched ? "" : " (not fetched)"}${note}`;
+}
+
 function renderRunHistory(data) {
   const runList = document.getElementById("run-history");
   if (!runList) return;
@@ -1237,7 +1244,7 @@ function render(data) {
   setSafeText(document.getElementById("side-project"), project);
   setSafeText(
     document.getElementById("ref"),
-    `${sanitizeBidi(data.branch || "")}${data.head ? ` @ ${data.head}` : ""}`
+    `${sanitizeBidi(data.branch || "")}${data.head ? ` @ ${data.head}` : ""}${runBaseText(data.base)}`
   );
   document.getElementById("clean").textContent = data.clean ? "Main checkout clean" : "Main checkout dirty";
   document.getElementById("stage").textContent = `Stage: ${(optimistic && optimistic.stage) || data.stage || "guard"}`;

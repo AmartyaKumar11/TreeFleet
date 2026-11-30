@@ -149,6 +149,7 @@ def pr_body(
     task_id: str = "",
     plan: str = "",
     acceptance: list[str] | tuple[str, ...] = (),
+    base_note: str = "",
 ) -> str:
     bullets = [_line(item)[:_BULLET_CAP] for item in acceptance[:_MAX_BULLETS]]
     bullets = [item for item in bullets if item] or ["The task is done as described in the plan"]
@@ -170,6 +171,8 @@ def pr_body(
         f"Checks: {_line(checks)}",
         f"Run: {run_id}",
     ]
+    if base_note:
+        lines.append(f"Base: {_line(base_note)}")
     if purpose:
         lines.append(f"Run goal: {_line(goal)}")
     return body_safe("\n".join(lines))

@@ -141,6 +141,24 @@ if [[ ! -d /var/lib/treefleet/repo/.git ]]; then
 else
   as_treefleet git -C /var/lib/treefleet/repo remote set-url origin "$TARGET_REPO_URL" || true
   as_treefleet git -C /var/lib/treefleet/repo fetch --depth 1 origin || true
+  # Keep the local default branch current so nothing branches from an old copy. Fast-forward only; say so if it cannot.
+  default_branch="$(as_treefleet git -C /var/lib/treefleet/repo symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)"
+  default_branch="${default_branch:-main}"
+  if as_treefleet git -C /var/lib/treefleet/repo rev-parse --verify --quiet "refs/remotes/origin/${default_branch}" >/dev/null; then
+    if [[ "$(as_treefleet git -C /var/lib/treefleet/repo rev-parse --abbrev-ref HEAD)" == "${default_branch}" ]]; then
+      if as_treefleet git -C /var/lib/treefleet/repo merge --ff-only "origin/${default_branch}" >/dev/null 2>&1; then
+        echo "==> fast-forwarded ${default_branch} to origin/${default_branch}"
+      else
+        echo "WARNING: could not fast-forward ${default_branch} to origin/${default_branch} (local changes or diverged history); runs still branch from origin/${default_branch}" >&2
+      fi
+    elif as_treefleet git -C /var/lib/treefleet/repo fetch origin "${default_branch}:${default_branch}" >/dev/null 2>&1; then
+      echo "==> fast-forwarded ${default_branch} to origin/${default_branch}"
+    else
+      echo "WARNING: could not fast-forward ${default_branch} to origin/${default_branch}; runs still branch from origin/${default_branch}" >&2
+    fi
+  else
+    echo "WARNING: origin/${default_branch} is not available; local ${default_branch} was not updated" >&2
+  fi
 fi
 unset GH_TOKEN clone_url
 chown -R treefleet:treefleet /var/lib/treefleet/repo
