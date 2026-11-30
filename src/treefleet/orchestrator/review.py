@@ -194,6 +194,44 @@ def _test_diff(text: str) -> str:
     return "\n".join(kept)
 
 
+_QUOTED = (
+    re.compile(r'"([^"\n]+)"'),
+    re.compile(r"“([^”\n]+)”"),
+    re.compile(r"`([^`\n]+)`"),
+    re.compile(r"(?<![\w'])'([^'\n]+)'(?![\w'])"),
+)
+_MIN_LITERAL = 3
+
+
+def _added_test_lines(text: str) -> str:
+    """Added lines of the test files in a diff, lowercased. A blob with no diff header counts as test text."""
+    body = _test_diff(text)
+    if "diff --git " not in text:
+        return body.lower()
+    added = [line[1:] for line in body.splitlines() if line.startswith("+") and not line.startswith("+++")]
+    return "\n".join(added).lower()
+
+
+def missing_literals(acceptance: list[str] | None, test_text: str) -> list[str]:
+    """Quoted literals from the acceptance bullets that no added test line contains.
+
+    A bullet with no quoted literal is skipped, a literal under three characters is ignored, and the
+    comparison ignores case. With no test lines in the diff there is nothing to compare and the result is empty.
+    """
+    added = _added_test_lines(test_text)
+    if not added.strip():
+        return []
+    missing: list[str] = []
+    for bullet in acceptance or []:
+        for pattern in _QUOTED:
+            for literal in pattern.findall(bullet):
+                text = literal.strip()
+                if len(text) < _MIN_LITERAL or text.lower() in added or text in missing:
+                    continue
+                missing.append(text)
+    return missing
+
+
 def shadowed_symbols(sources: dict[str, str]) -> list[str]:
     """Names a Python test module defines at module level after importing the same name from src.
 
@@ -239,9 +277,16 @@ def apply_rubric(
     test_text: str,
     functions: list[str],
     test_sources: dict[str, str] | None = None,
+    acceptance: list[str] | None = None,
+    literal_blocks: bool = True,
 ) -> ReviewVerdict:
-    """Quality notes become suggestions. Only a real gap can revise or reject."""
+    """Quality notes become suggestions. Only a real gap can revise or reject.
+
+    A quoted literal from an acceptance bullet that no added test line contains is a revise blocker, unless
+    literal_blocks is False (the one revision this check may cause was already spent). Then it is a suggestion.
+    """
     covered = _test_diff(test_text)
+    unmet_notes = [f'acceptance literal not tested: "{item}"'[:500] for item in missing_literals(acceptance, test_text)]
     uncovered = [name for name in functions if name not in covered]
     asserts_nothing = bool(covered) and "assert " not in covered
     blockers: list[str] = []
@@ -257,6 +302,8 @@ def apply_rubric(
         blockers.append("no coverage for " + ", ".join(uncovered))
     for item in shadowed_symbols(test_sources or {}):
         blockers.append(f"{item}; remove it and call the imported function")
+    if literal_blocks:
+        blockers.extend(unmet_notes)
     if blockers:
         kind = "reject" if checks_failed or outside_scope or empty_diff else "revise"
         changes = blockers if kind == "revise" else []
@@ -271,7 +318,8 @@ def apply_rubric(
             }
         )
     ideas: list[str] = []
-    for item in [*verdict.suggestions, *verdict.reasons, *verdict.required_changes]:
+    extra = [] if literal_blocks else unmet_notes
+    for item in [*verdict.suggestions, *verdict.reasons, *verdict.required_changes, *extra]:
         text = item.strip()
         if text and text not in ideas:
             ideas.append(text[:500])
@@ -699,10 +747,13 @@ def _test_sources(repo: Path, result: WorkerResult) -> dict[str, str]:
 
 def _prompt(task: Any, result: WorkerResult, round_no: int, snapshot: str, note: str) -> str:
     checks = ", ".join(f"{item.name}:{'pass' if item.passed else 'fail'}" for item in result.checks) or "none"
+    bullets = acceptance_for(getattr(task, "acceptance", []), getattr(task, "check_ids", []), task.instructions)
+    criteria = "\n".join(f"- {item}" for item in bullets) or "none"
     return (
         f"Task {task.id}: {task.instructions}\n"
         f"Round {round_no}. Status {result.status}. Checks: {checks}.\n"
         f"Allowed: {task.allowed_paths}.\n"
+        f"Acceptance criteria (the diff must satisfy each one):\n{criteria}\n"
         f"{note}\n"
         f"Read-only gitops diff:\n{snapshot[:4000]}\n"
         "If checks failed, verdict is revise or reject."
@@ -873,7 +924,11 @@ async def _live_verdict(bundle: RunBundle, task: Any, result: WorkerResult, roun
         not in_scope(item.path, list(task.allowed_paths), list(task.denied_paths)) for item in result.files_changed
     )
     names = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", task.instructions)
-    return apply_rubric(
+    bullets = acceptance_for(task.acceptance, task.check_ids, task.instructions)
+    # At most one revision round per task may come from the literal check. After that it is advice.
+    unmet = missing_literals(bullets, snapshot)
+    allow_block = bundle.literal_rounds.get(task.id, 0) < 1
+    final = apply_rubric(
         verdict,
         checks_failed=any(not item.passed for item in result.checks),
         outside_scope=outside,
@@ -881,7 +936,12 @@ async def _live_verdict(bundle: RunBundle, task: Any, result: WorkerResult, roun
         test_text=snapshot,
         functions=names,
         test_sources=_test_sources(bundle.repo, result),
+        acceptance=bullets,
+        literal_blocks=allow_block,
     )
+    if unmet and allow_block and final.verdict == "revise":
+        bundle.literal_rounds[task.id] = bundle.literal_rounds.get(task.id, 0) + 1
+    return final
 
 
 async def _redispatch(

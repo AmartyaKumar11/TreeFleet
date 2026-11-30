@@ -162,6 +162,8 @@ class RunBundle:
         self.pr_hook_hosts: list[str] = []
         # One public line per pull request this run opened. The report lists them.
         self.pr_lines: list[str] = []
+        # Revision rounds the acceptance-literal check has caused, per task. One is the limit.
+        self.literal_rounds: dict[str, int] = {}
 
 
 def _phase(bundle: RunBundle, name: str, duration_s: float) -> None:
