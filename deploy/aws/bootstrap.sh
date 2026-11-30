@@ -184,6 +184,7 @@ echo "==> install helper scripts and systemd units"
 install -d -m 0755 /usr/local/lib/treefleet
 install -o root -g root -m 0755 /opt/treefleet/deploy/aws/render-env.sh /usr/local/lib/treefleet/render-env.sh
 install -o root -g root -m 0755 /opt/treefleet/deploy/aws/render-config.sh /usr/local/lib/treefleet/render-config.sh
+install -o root -g root -m 0644 /opt/treefleet/deploy/aws/render_config.py /usr/local/lib/treefleet/render_config.py
 install -o root -g root -m 0755 /opt/treefleet/deploy/aws/setup-host.sh /usr/local/lib/treefleet/setup-host.sh
 install -o root -g root -m 0755 /opt/treefleet/deploy/aws/idle-watch.sh /usr/local/lib/treefleet/idle-watch.sh
 install -o root -g root -m 0644 /opt/treefleet/deploy/aws/idle_decide.py /usr/local/lib/treefleet/idle_decide.py
