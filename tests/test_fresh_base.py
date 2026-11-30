@@ -383,3 +383,74 @@ def test_bootstrap_fast_forwards_the_default_branch_and_reports_failure() -> Non
     assert 'merge --ff-only "origin/${default_branch}"' in boot
     assert "WARNING: could not fast-forward" in boot
     assert boot.index("fetch --depth 1 origin") < boot.index("--ff-only")
+
+
+def _shallow_clone(remote: Remote, root: Path) -> Path:
+    target = root / "shallow"
+    subprocess.run(["git", "clone", "--depth", "1", remote.bare.as_uri(), str(target)], check=True, capture_output=True)
+    _identity(target)
+    assert _run(["rev-parse", "--is-shallow-repository"], target) == "true"
+    return target
+
+
+def test_shallow_clone_starts_from_the_remote_tip_and_counts_drift(remote: Remote, tmp_path: Path) -> None:
+    remote.advance("a.txt", "a\n")
+    shallow = _shallow_clone(remote, tmp_path)
+    started = _run(["rev-parse", "HEAD"], shallow)
+    remote.advance("b.txt", "b\n")
+    tip = remote.advance("c.txt", "c\n")
+
+    found = resolve_base(shallow, "HEAD")
+    drift = check_base_drift(shallow, started, "main")
+
+    assert found.sha == tip
+    assert drift is not None
+    assert drift.behind == 2
+    assert drift.note == "base is 2 commits behind origin/main"
+    assert _run(["rev-parse", "--is-shallow-repository"], shallow) == "true"
+
+
+def test_drift_that_cannot_be_counted_degrades_to_could_not_check(remote: Remote, tmp_path: Path) -> None:
+    shallow = _shallow_clone(remote, tmp_path)
+    remote.advance("a.txt", "a\n")
+
+    drift = check_base_drift(shallow, "0" * 40, "main")
+
+    assert drift is not None
+    assert drift.behind is None
+    assert drift.note == "could not check whether origin/main moved after this run started"
+
+
+def test_git_timeout_never_fails_the_run_start_or_the_drift_check(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import treefleet.git.refs as refs
+
+    started = _run(["rev-parse", "HEAD"], remote.repo)
+
+    def hang(args: list[str], cwd: Path | None = None, timeout: float = 30):  # noqa: ANN202
+        if args[0] == "fetch":
+            raise subprocess.TimeoutExpired(args, timeout)
+        return real(args, cwd=cwd, timeout=timeout)
+
+    real = refs.run_git
+    monkeypatch.setattr(refs, "run_git", hang)
+
+    drift = check_base_drift(remote.repo, started, "main")
+    assert drift is not None and drift.behind is None
+    with pytest.raises(StaleBaseError):
+        resolve_base(remote.repo, "HEAD")
+    assert resolve_base(remote.repo, "HEAD", allow_stale=True).stale_allowed is True
+
+
+def test_a_broken_drift_check_is_reported_in_the_pr_body(remote: Remote) -> None:
+    provider = _BodyProvider()
+    events: list[tuple[str, str, dict[str, object]]] = []
+
+    def broken() -> None:
+        raise RuntimeError("boom")
+
+    _drive(provider, _hooks(events), broken)
+
+    assert provider.bodies, "the pull request is still opened"
+    assert "Base: could not check whether origin/main moved after this run started" in provider.bodies[0]

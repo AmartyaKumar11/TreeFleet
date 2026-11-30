@@ -142,7 +142,10 @@ def pr_base_for(settings: object, override: str | None = None) -> str | None:
 def fetch_origin_branch(repo: Path, branch: str, *, timeout: float = 120) -> str | None:
     """Fetch origin/<branch> and return its commit sha, or None when the fetch or the lookup fails."""
     spec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
-    proc = run_git(["fetch", "origin", spec], cwd=repo, timeout=timeout)
+    try:
+        proc = run_git(["fetch", "origin", spec], cwd=repo, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if proc.returncode != 0:
         return None
     return resolve_commit(repo, f"refs/remotes/origin/{branch}")
@@ -222,10 +225,11 @@ def check_base_drift(repo: Path, base_sha: str, base: str, *, fetch_timeout: flo
         return BaseDrift(base=base, started_sha=base_sha, current_sha="", behind=None)
     if current == base_sha:
         return None
-    counted = run_git(["rev-list", "--count", f"{base_sha}..{current}"], cwd=repo, timeout=30)
     try:
+        counted = run_git(["rev-list", "--count", f"{base_sha}..{current}"], cwd=repo, timeout=30)
         behind = int(counted.stdout.strip()) if counted.returncode == 0 else None
-    except ValueError:
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        # A shallow clone can lack the history to count. Say so; never fail the run over it.
         behind = None
     if behind == 0:
         return None

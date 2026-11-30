@@ -151,7 +151,8 @@ def drive(
         try:
             drift = base_check()
         except Exception:
-            drift = None
+            # The check itself broke. Say it could not be made instead of passing as current.
+            drift = BaseDrift(base=settings.base, started_sha="", current_sha="", behind=None)
     base_note = drift.detail if drift is not None else ""
     if drift is not None:
         for task in tasks:
